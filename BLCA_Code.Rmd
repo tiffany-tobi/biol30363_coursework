@@ -1,0 +1,646 @@
+---
+title: "BLCA"
+output:
+  pdf_document:
+    latex_engine: xelatex
+  html_document: default
+  word_document: default
+date: "2025-12-09"
+---
+
+```{r setup, echo=FALSE}
+setwd("~/Downloads/BIOL3063/BLCA")
+
+library(SummarizedExperiment)  # For working with SummarizedExperiment objects
+library(ggplot2)        # For creating plots
+library(ggrepel)
+library(dplyr)  
+library(DESeq2)
+library(tidyr)
+library(biomaRt)
+library(pheatmap)
+library(patchwork)
+
+set.seed(123)
+
+### Loading data ###
+blca <- read.csv("TCGA-BLCA_StageI_vs_StageIV_counts.csv", 
+                      stringsAsFactors = FALSE, row.names = 1)
+blca_coldata <- read.csv("TCGA-BLCA_StageI_vs_StageIV_coldata.csv")
+
+sample_info <- strsplit(colnames(blca), "_")
+sample_type <- sapply(sample_info, function(x) x[4])
+normal_tissue <- which(!grepl("01", sample_type)) #identifies normal tissues in dataset
+blca <- blca[,-normal_tissue]
+blca_coldata <- blca_coldata[-normal_tissue,]
+
+blca_coldata$stage <- gsub(" ", "_", blca_coldata$stage)
+
+blca_coldata$preservation <- ifelse(grepl("01A", blca_coldata$sample), "oct", "ffpe")
+
+### Making sample metadata ###
+blca_metadata <- data.frame(
+  sample_id = colnames(blca),
+  stage = blca_coldata$stage,
+  preservation = blca_coldata$preservation,
+  stringsAsFactors = FALSE
+)
+
+### Making the Summarized Experiment Object ###
+se_blca <- SummarizedExperiment(
+  assays = list(counts = as.matrix(blca)),
+  colData = blca_metadata,
+  rowData = data.frame(gene_name = rownames(blca))
+)
+
+### Dataset Exploration ###
+cat("SummarizedExperiment dimensions:", dim(se_blca), "\n")
+cat("Sample metadata:\n")
+print(head(colData(se_blca)))
+cat("Stage distribution:\n")
+print(table(colData(se_blca)$stage))
+
+### Quality Checks ###
+count_data <- assay(se_blca)
+missing_counts <- sum(is.na(count_data))
+library_sizes <- colSums(count_data)
+
+cat("Missing values in count data:", missing_counts, "\n")
+cat("Library size range:", range(library_sizes), "\n")
+cat("Library size summary:\n")
+print(summary(library_sizes))
+
+total_counts_per_sample <- colSums(count_data)
+cat("\nTotal counts per sample:\n")
+print(total_counts_per_sample)
+
+total_counts_per_gene <- rowSums(count_data)
+cat("\nTotal counts per gene (first 10):\n")
+print(head(total_counts_per_gene, 10))
+
+### Filtering genes ###
+genes_to_keep <- total_counts_per_gene >= 10 & rowSums(count_data > 0) >= 3
+se_blca_filtered <- se_blca[genes_to_keep, ]
+
+cat("Genes passing filter:", sum(genes_to_keep), "\n")
+cat("Percentage of genes kept:", round(100 * sum(genes_to_keep) / nrow(count_data), 2), "%\n")
+
+count_data <- assay(se_blca_filtered)
+library_sizes <- colSums(count_data)
+
+### Outlier Identification ###
+outlier_threshold <- 2 * sd(library_sizes)
+potential_outliers <- which(abs(library_sizes - mean(library_sizes)) > outlier_threshold)
+
+cat("Potential outliers (library size > 2 SD from mean):", length(potential_outliers), "\n")
+if(length(potential_outliers) > 0) {
+  cat("Outlier sample IDs:\n")
+  print(colnames(se_blca_filtered)[potential_outliers])
+}
+se_blca_filtered <- se_blca_filtered[,-potential_outliers]
+
+count_data <- assay(se_blca_filtered)
+library_sizes <- colSums(count_data)
+blca_metadata <- blca_metadata[-potential_outliers, ]
+
+### Library Size Normalisation ###
+log_counts <- log(count_data + 1) 
+log_geometric_mean <- rowMeans(log_counts)
+size_factors <- apply(count_data, 2, function(x) {
+  median((log(x + 1) - log_geometric_mean)[x > 0])
+})
+size_factors <- exp(size_factors)
+
+cat("Size factors:\n")
+print(size_factors)
+
+normalized_counts <- sweep(count_data, 2, size_factors, "/")
+
+raw_lib_sizes <- colSums(count_data)
+norm_lib_sizes <- colSums(normalized_counts)
+
+cat("\nComparison of library sizes:\n")
+comparison_df <- data.frame(
+  sample = names(raw_lib_sizes),
+  raw = raw_lib_sizes,
+  normalized = norm_lib_sizes,
+  stage = colData(se_blca_filtered)$stage
+)
+print(comparison_df)
+
+
+comparison_long <- pivot_longer(comparison_df, 
+                               cols = c(raw, normalized),
+                               names_to = "type",
+                               values_to = "library_sizes")
+
+p1 <- ggplot(comparison_long, aes(x = sample, y = library_sizes, fill = type)) +
+  geom_bar(stat = "identity", position = "dodge") +
+  labs(title = "Raw vs Normalized Library Sizes",
+       x = "Sample",
+       y = "Library Size",
+       fill = "Type") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) +
+  theme(plot.title = element_text(hjust = 0.5))
+
+print(p1)
+
+### Library Size Comparison By Stage ###
+library_sizes_df <- data.frame(
+  sample_id = colnames(se_blca_filtered),
+  library_size = library_sizes,
+  stage = colData(se_blca_filtered)$stage
+)
+
+p2 <- ggplot(library_sizes_df, aes(x = stage, y = library_size, fill = stage)) +
+  geom_boxplot() +
+  scale_y_log10() +
+  labs(title = "Library Sizes by Stage",
+       x = "Stage",
+       y = "Library Size (log10)",
+       fill = "Stage") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+print(p2)
+
+### Genes By Stage ###
+genes_detected <- colSums(count_data > 0)
+genes_detected_df <- data.frame(
+  sample_id = colnames(se_blca_filtered),
+  genes_detected = genes_detected,
+  stage = colData(se_blca_filtered)$stage
+)
+
+p3 <- ggplot(genes_detected_df, aes(x = stage, y = genes_detected, fill = stage)) +
+  geom_boxplot() +
+  labs(title = "Genes Detected by Stage",
+       x = "Stage",
+       y = "Number of Genes Detected",
+       fill = "Stage") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+print(p3)
+
+cat("Gene detection statistics:\n")
+cat("Range:", range(genes_detected), "\n")
+cat("Mean genes detected:", round(mean(genes_detected)), "\n")
+
+### Correlation Heatmap ###
+sample_cor <- cor(count_data)
+heatmap(sample_cor, main = "Sample Correlation Heatmap", 
+        col = colorRampPalette(c("blue", "white", "red"))(100))
+
+
+### PCA Analysis ###
+pca_data <- t(normalized_counts)
+
+cat("PCA data dimensions:", dim(pca_data), "\n")
+cat("Samples:", nrow(pca_data), "Genes:", ncol(pca_data), "\n")
+
+pca_result <- prcomp(pca_data, center = TRUE)
+
+cat("PCA completed. Number of components:", ncol(pca_result$x), "\n")
+
+pca_df <- data.frame(
+  PC1 = pca_result$x[, 1],
+  PC2 = pca_result$x[, 2],
+  stage = colData(se_blca_filtered)$stage
+)
+
+p4 <- ggplot(pca_df, aes(x = PC1, y = PC2, color = stage)) +
+  geom_point(size = 2) +
+  labs(x = paste0("PC1 (", round(summary(pca_result)$importance[2,1] * 100, 1), "%)"),
+       y = paste0("PC2 (", round(summary(pca_result)$importance[2,2] * 100, 1), "%)"),
+       color = "Stage") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+print(p4)
+
+pc1_loadings <- pca_result$rotation[, 1]
+pc1_top_genes <- order(abs(pc1_loadings), decreasing = TRUE)[1:10]
+
+cat("Top 10 genes contributing to PC1:\n")
+pc1_contributions <- data.frame(
+  gene = names(pc1_loadings)[pc1_top_genes],
+  loading = pc1_loadings[pc1_top_genes],
+  row.names = NULL
+)
+print(pc1_contributions)
+
+pc2_loadings <- pca_result$rotation[, 2]
+pc2_top_genes <- order(abs(pc2_loadings), decreasing = TRUE)[1:10]
+
+cat("\nTop 10 genes contributing to PC2:\n")
+pc2_contributions <- data.frame(
+  gene = names(pc2_loadings)[pc2_top_genes],
+  loading = pc2_loadings[pc2_top_genes],
+  row.names = NULL
+)
+print(pc2_contributions)
+
+### Variance Analysis ###
+variance_explained <- summary(pca_result)$importance[2, 1:10] * 100
+variance_df <- data.frame(
+  PC = 1:10,
+  Variance = variance_explained
+)
+
+p5 <- ggplot(variance_df, aes(x = PC, y = Variance)) +
+  geom_bar(stat = "identity", fill = "chocolate4") +
+  labs(title = "Variance Explained by Principal Components",
+       x = "Principal Component",
+       y = "Variance Explained (%)") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5)) + 
+  scale_x_continuous(breaks = c(1:10))
+
+print(p5)
+
+cat("Variance explained by first 5 components:\n")
+print(round(variance_explained[1:5], 2))
+
+### DESeq2 Data Prep ###
+count_data <- round(count_data)
+cat("Count data converted to integers\n")
+cat("Data type:", class(count_data[1,1]), "\n")
+
+blca_metadata$stage <- factor(blca_metadata$stage)
+blca_metadata$preservation <- factor(blca_metadata$preservation)
+cat("Stage levels:", levels(blca_metadata$stage), "\n")
+cat("Sample distribution by stage:\n")
+print(table(blca_metadata$stage))
+
+dds_blca <- DESeqDataSetFromMatrix(
+  countData = count_data,
+  colData = blca_metadata,
+  design = ~ stage
+)
+
+cat("DESeq2 dataset class:", class(dds_blca), "\n")
+cat("DESeq2 dataset dimensions:", dim(dds_blca), "\n")
+
+dds_blca <- estimateSizeFactors(dds_blca)
+
+cat("Estimated size factors:\n")
+print(sizeFactors(dds_blca))
+
+cat("\nDesign matrix:\n")
+print(design(dds_blca))
+
+cat("\nSample metadata:\n")
+print(colData(dds_blca))
+
+cat("\nDataset dimensions:\n")
+cat("Number of genes:", nrow(dds_blca), "\n")
+cat("Number of samples:", ncol(dds_blca), "\n")
+
+## PCA Comparison ##
+dds <- DESeqDataSetFromMatrix(
+  countData = count_data,
+  colData = blca_metadata,
+  design = ~ preservation + stage
+)
+
+dds <- DESeq(dds)
+vvs <- vst(dds, blind = F)
+
+p6 <- plotPCA(vvs, intgroup=c("preservation", "stage"))
+comparison <- p4 | p6
+print(comparison)
+
+### Quality Control ###
+max_counts_per_gene <- apply(count_data, 1, max)
+high_count_genes <- max_counts_per_gene > 10000
+cat("\nGenes with very high counts (>10,000):", sum(high_count_genes), "\n")
+
+total_counts_per_sample <- colSums(count_data)
+low_count_samples <- total_counts_per_sample < 1000000
+cat("Samples with very low total counts (<1M):", sum(low_count_samples), "\n")
+
+quality_data <- data.frame(
+  sample = colnames(dds_blca),
+  total_counts = total_counts_per_sample,
+  size_factor = sizeFactors(dds_blca),
+  stage = colData(dds_blca)$stage
+)
+
+p7 <- ggplot(quality_data, aes(x = total_counts, y = size_factor, color = stage)) +
+  geom_point(size = 3) +
+  geom_text(aes(label = sample), vjust = -0.5, size = 3) +
+  labs(title = "Quality Assessment: Total Counts vs Size Factors",
+       x = "Total Counts",
+       y = "Size Factor",
+       color = "Stage") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+print(p7)
+
+gene_variances <- apply(counts(dds_blca), 1, var)
+zero_variance_genes <- sum(gene_variances == 0, na.rm = TRUE)
+cat("Genes with zero variance:", zero_variance_genes, "\n")
+
+missing_counts <- sum(is.na(count_data))
+cat("\nMissing values in count data:", missing_counts, "\n")
+
+### Running DESeq2 ###
+dds_blca <- DESeq(dds_blca)
+
+cat("Dataset dimensions:", dim(dds_blca), "\n")
+
+res <- results(dds_blca, contrast = c("stage", "Stage_IV", "Stage_I"))
+cat("\nResults summary:\n")
+print(summary(res))
+
+##Adding in Gene Names##
+res$ensembl <- sapply( strsplit( gsub("\\..*", "", rownames(res)), split="\\+" ), "[", 1 )
+
+ensembl = useMart( "ensembl", dataset = "hsapiens_gene_ensembl" )
+genemap <- getBM(
+  attributes = c("ensembl_gene_id", "hgnc_symbol"),
+  filters = "ensembl_gene_id",
+  values = res$ensembl,
+  mart = ensembl)
+idx <- match( res$ensembl, genemap$ensembl_gene_id )
+res$entrez <- genemap$entrezgene[ idx ]
+res$hgnc_symbol <- genemap$hgnc_symbol[ idx ]
+
+### Multiple Testing Correction ###
+log2fc <- res$log2FoldChange
+cat("Log2 fold change summary:\n")
+print(summary(log2fc))
+
+extreme_fc <- abs(log2fc) > 5
+cat("\nGenes with extreme fold changes (>5):", sum(extreme_fc, na.rm = TRUE), "\n")
+
+padj <- res$padj
+pvalues <- res$pvalue
+cat("\nP-value summary:\n")
+print(summary(pvalues))
+
+uncorrected_significant <- sum(pvalues < 0.05, na.rm = TRUE)
+cat("Genes with p < 0.05 (uncorrected):", uncorrected_significant, "\n")
+
+corrected_significant <- sum(padj < 0.05, na.rm = TRUE)
+cat("Genes with padj < 0.05 (corrected):", corrected_significant, "\n")
+
+difference <- uncorrected_significant - corrected_significant
+cat("Difference due to multiple testing correction:", difference, "\n")
+
+### Filtering Significant Genes ###
+alpha = 0.05
+significant_results <- res[res$padj < alpha & !is.na(res$padj), ]
+cat("Significant results dimensions:", dim(significant_results), "\n")
+
+large_fc_results <- res[abs(log2fc) > 1 & !is.na(log2fc), ]
+cat("Large fold change results dimensions:", dim(large_fc_results), "\n")
+
+combined_filter <- res$padj < alpha & abs(log2fc) > 1 & !is.na(res$padj) & !is.na(log2fc)
+filtered_results <- res[combined_filter, ]
+cat("Combined filter results dimensions:", dim(filtered_results), "\n")
+
+### Upregulated and Downregulated Genes ###
+upregulated <- res$padj < alpha & log2fc > 1
+cat("Up-regulated genes:", sum(upregulated, na.rm = TRUE), "\n")
+
+downregulated <- res$padj < alpha & log2fc < -1
+cat("Down-regulated genes:", sum(downregulated, na.rm = TRUE), "\n")
+
+top_upregulated <- order(log2fc, decreasing = TRUE)[1:10]
+top_downregulated <- order(log2fc, decreasing = FALSE)[1:10]
+
+cat("\nTop 10 up-regulated genes by LFC:\n")
+top_up_genes <- data.frame(
+  gene = res$hgnc_symbol[top_upregulated],
+  log2FC = log2fc[top_upregulated],
+  padj = padj[top_upregulated]
+)
+print(top_up_genes)
+
+cat("\nTop 10 down-regulated genes by LFC:\n")
+top_down_genes <- data.frame(
+  gene = res$hgnc_symbol[top_downregulated],
+  log2FC = log2fc[top_downregulated],
+  padj = padj[top_downregulated]
+)
+print(top_down_genes)
+
+### Volcano Plot ###
+volcano_data <- data.frame(
+  gene = res$hgnc_symbol,
+  log2FC = res$log2FoldChange,
+  neg_log10_padj = -log10(padj),
+  padj = padj,
+  significant = padj < alpha & !is.na(padj)
+)
+
+volcano_data$regulation <- "Not significant"
+volcano_data$regulation[volcano_data$log2FC > 1 & volcano_data$significant] <- "Up-regulated"
+volcano_data$regulation[volcano_data$log2FC < -1 & volcano_data$significant] <- "Down-regulated"
+
+f1 <- ggplot(volcano_data, aes(x = log2FC, y = neg_log10_padj)) +
+  geom_point(aes(color = regulation), alpha = 0.6, size = 1) +
+  scale_color_manual(values = c("Not significant" = "grey", 
+                                "Up-regulated" = "red", 
+                                "Down-regulated" = "blue")) +
+  xlim(-25,25) +
+  geom_vline(xintercept = c(-1, 1), linetype = "dashed", color = "black", alpha = 0.5) +
+  geom_hline(yintercept = -log10(0.05), linetype = "dashed", color = "black", alpha = 0.5) +
+  labs(x = expression("log"[2]*"FC"),
+       y = expression("-log"[10]*"p-value"),
+       color = "Regulation") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+  theme(legend.position = "bottom") 
+
+print(f1)
+
+n_up <- sum(volcano_data$regulation == "Up-regulated", na.rm = TRUE)
+n_down <- sum(volcano_data$regulation == "Down-regulated", na.rm = TRUE)
+n_total <- sum(volcano_data$regulation != "Not significant", na.rm = TRUE)
+
+cat("Gene count summary:\n")
+cat("Total significant genes:", n_total, "\n")
+cat("Up-regulated genes:", n_up, "\n")
+cat("Down-regulated genes:", n_down, "\n")
+
+### MA Plot ###
+mean_expression <- rowMeans(counts(dds_blca, normalized = TRUE))
+ma_data <- data.frame(
+  gene = res$hgnc_symbol,
+  mean_expr = log2(mean_expression + 1),
+  log2FC = res$log2FoldChange,
+  padj = res$padj,
+  significant = res$padj < 0.05 & !is.na(res$padj)
+)
+
+f2 <- ggplot(ma_data, aes(x = mean_expr, y = log2FC)) +
+  geom_point(aes(color = significant), alpha = 0.6) +
+  scale_color_manual(values = c("FALSE" = "grey", "TRUE" = "red")) +
+  labs(title = "MA Plot: Mean Expression vs Fold Change",
+       x = expression("log"[2]*"(Mean Expression + 1)"),
+       y = expression("log"[2]*"FC"),
+       color = "Significant") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5)) +
+  theme(legend.position = "bottom")
+
+print(f2)
+
+f3 <- ggplot(ma_data, aes(x = mean_expr, y = log2FC)) +
+  geom_point(aes(color = significant), alpha = 0.6) +
+  scale_color_manual(values = c("FALSE" = "grey", "TRUE" = "red")) +
+  geom_smooth(method = "loess", color = "blue", se = TRUE) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
+  labs(title = "MA Plot with Smoothing Line",
+       x = expression("log"[2]*"(Mean Expression + 1)"),
+       y = expression("log"[2]*"FC"),
+       color = "Significant") +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5)) +
+  theme(legend.position = "bottom")
+
+print(f3)
+
+plotMA(res, main = "DESeq2 MA Plot", ylim = c(-25, 25))
+
+### Heatmap of Top Significant Genes ###
+blca_coldata <- blca_coldata[-potential_outliers,]
+ann_df <- data.frame(stage = blca_coldata$stage)
+row.names(ann_df) <- colnames(dds_blca)
+
+significant_genes <- res[order(res$padj), ][1:21, ]
+significant_genes <- significant_genes[-7,] #removed becuase it has no corresponding hgnc symbol
+label_rows = significant_genes$hgnc_symbol
+
+vsd <- vst(dds_blca, blind = F)
+mat <- assay(vsd)
+f4 <- pheatmap(mat[rownames(mat) %in% rownames(significant_genes)[1:20], colnames(mat) %in% colnames(dds_blca)],
+         annotation_col = ann_df,
+         labels_row = label_rows,
+         legend = T,
+         show_colnames=F 
+    )
+print(f4)
+
+top_significant <- res[order(res$padj), ][1:10, ]
+top_gene_ids <- rownames(top_significant)
+top_gene_counts <- counts(dds_blca, normalized = TRUE)[top_gene_ids, ]
+
+sample_annotation <- data.frame(
+  Stage = colData(dds_blca)$stage,
+  row.names = colnames(dds_blca)
+)
+
+heatmap(top_gene_counts,
+        main = "Top 10 Differentially Expressed Genes",
+        col = colorRampPalette(c("blue", "white", "red"))(100),
+        scale = "row",
+        margins = c(10, 10))
+
+log_counts <- log2(top_gene_counts + 1)
+heatmap(log_counts,
+        main = "Top 10 Genes (Log-transformed)",
+        col = colorRampPalette(c("blue", "white", "red"))(100),
+        scale = "row",
+        margins = c(10, 10))
+
+### Comprehensive Results Summary ###
+results_summary <- data.frame(
+  Metric = c("Total genes tested", 
+             "Significant genes (padj < 0.05)",
+             "Up-regulated genes (log2FC > 1, padj < 0.05)",
+             "Down-regulated genes (log2FC < -1, padj < 0.05)",
+             "Genes with large fold change (|log2FC| > 2)",
+             "Genes with extreme fold change (|log2FC| > 5)"),
+  Count = c(nrow(res),
+            sum(res$padj < 0.05, na.rm = TRUE),
+            sum(res$log2FoldChange > 1 & res$padj < 0.05, na.rm = TRUE),
+            sum(res$log2FoldChange < -1 & res$padj < 0.05, na.rm = TRUE),
+            sum(abs(res$log2FoldChange) > 2, na.rm = TRUE),
+            sum(abs(res$log2FoldChange) > 5, na.rm = TRUE))
+)
+cat("Differential Expression Results Summary:\n")
+print(results_summary)
+
+fc_summary <- data.frame(
+  Range = c("log2FC < -2", "-2 ≤ log2FC < -1", "-1 ≤ log2FC < 0", 
+            "0 ≤ log2FC < 1", "1 ≤ log2FC < 2", "log2FC ≥ 2"),
+  Count = c(sum(res$log2FoldChange < -2, na.rm = TRUE),
+            sum(res$log2FoldChange >= -2 & res$log2FoldChange < -1, na.rm = TRUE),
+            sum(res$log2FoldChange >= -1 & res$log2FoldChange < 0, na.rm = TRUE),
+            sum(res$log2FoldChange >= 0 & res$log2FoldChange < 1, na.rm = TRUE),
+            sum(res$log2FoldChange >= 1 & res$log2FoldChange < 2, na.rm = TRUE),
+            sum(res$log2FoldChange >= 2, na.rm = TRUE))
+)
+
+cat("\nFold Change Distribution:\n")
+print(fc_summary)
+
+cat("\nBiological Interpretation:\n")
+cat("Difference in cancer stages resulted in significant changes in gene expression.\n")
+cat("The analysis identified", sum(res$padj < 0.05, na.rm = TRUE), "significantly differentially expressed genes.\n")
+cat("Of these,", sum(res$log2FoldChange > 1 & res$padj < 0.05, na.rm = TRUE), "genes were up-regulated and", 
+    sum(res$log2FoldChange < 1 & res$padj < 0.05, na.rm = TRUE), "genes were down-regulated.\n")
+cat("The largest fold changes observed were", round(max(abs(res$log2FoldChange), na.rm = TRUE), 2), 
+    "fold up-regulation and", round(min(res$log2FoldChange, na.rm = TRUE), 2), "fold down-regulation.\n")
+
+###Generating CSVs for Functional Analysis ###
+upreg <- subset(res, log2FoldChange > 1)
+upreg_most_sig <- upreg[order(upreg$padj),][1:100, ]
+genes_up <- upreg_most_sig$hgnc_symbol
+write.csv(genes_up, file="genes_up.csv")
+
+downreg <- subset(res, log2FoldChange < -1)
+downreg_most_sig <- downreg[order(downreg$padj),][1:100, ]
+genes_down <- downreg_most_sig$hgnc_symbol
+write.csv(genes_down, file="genes_down.csv")
+
+### Visualising Top 5 Significant DEGs - Up and Down ###
+upreg_10 <- rownames(upreg[order(upreg$padj),][1:6, ])
+upreg_10 <- upreg_10[-5]
+gene_ids_up <- genes_up[1:6]
+gene_ids_up <- gene_ids_up[-5]
+
+plot_list_up = list()
+for(i in 1:length(gene_ids_up)){
+  data <- plotCounts(dds_blca, gene = upreg_10[i], intgroup = "stage", returnData = T)
+  plot <- ggplot(data, aes(x =stage, y=count, fill = stage)) + 
+  geom_boxplot(aes(fill = stage)) + 
+  scale_y_log10() +
+  labs(title = gene_ids_up[i],
+       y = c("log(normalised count)")) + 
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+  plot_list_up[[i]] = plot
+}
+
+up_plot <- wrap_plots(plot_list_up, ncol =5)
+
+downreg_10 <- rownames(downreg[order(downreg$padj),][1:6, ])
+downreg_10 <- downreg_10[-3]
+gene_ids_down <- genes_down[1:6]
+gene_ids_down <- gene_ids_down[-3]
+
+plot_list_down = list()
+for(i in 1:length(gene_ids_down)){
+  data <- plotCounts(dds_blca, gene = downreg_10[i], intgroup = "stage", returnData = T)
+  plot <- ggplot(data, aes(x =stage, y=count, fill = stage)) + 
+  geom_boxplot(aes(fill = stage)) + 
+  scale_y_log10() +
+  labs(title = gene_ids_down[i],
+       y = c("log(normalised count)")) + 
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5))
+  plot_list_down[[i]] = plot
+}
+
+down_plot <- wrap_plots(plot_list_down, ncol =5)
+
+f5 <- up_plot / down_plot 
+print(f5)
+```
